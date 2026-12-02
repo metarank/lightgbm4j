@@ -6,6 +6,13 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
@@ -54,12 +61,10 @@ public class LGBMBooster implements AutoCloseable {
             if (os.startsWith("Linux") || os.startsWith("LINUX")) {
                 try {
                     if (arch.startsWith("amd64") || arch.startsWith("x86_64")) {
-                        loadNative("lightgbm4j/linux/x86_64/", "lib_lightgbm.so");
-                        loadNative("lightgbm4j/linux/x86_64/", "lib_lightgbm_swig.so");
+                        loadNative("lightgbm4j/linux/x86_64/", "lib_lightgbm.so", "lib_lightgbm_swig.so");
                         nativeLoaded = true;
                     } else if (arch.startsWith("aarch64") || arch.startsWith("arm64")) {
-                        loadNative("lightgbm4j/linux/aarch64/", "lib_lightgbm.so");
-                        loadNative("lightgbm4j/linux/aarch64/", "lib_lightgbm_swig.so");
+                        loadNative("lightgbm4j/linux/aarch64/", "lib_lightgbm.so", "lib_lightgbm_swig.so");
                         nativeLoaded = true;
                     }
                 } catch (UnsatisfiedLinkError err) {
@@ -78,12 +83,10 @@ public class LGBMBooster implements AutoCloseable {
             } else if (os.startsWith("Mac")) {
                 try {
                     if (arch.startsWith("amd64") || arch.startsWith("x86_64")) {
-                        loadNative("lightgbm4j/osx/x86_64/", "lib_lightgbm.dylib");
-                        loadNative("lightgbm4j/osx/x86_64/", "lib_lightgbm_swig.dylib");
+                        loadNative("lightgbm4j/osx/x86_64/", "lib_lightgbm.dylib", "lib_lightgbm_swig.dylib");
                         nativeLoaded = true;
                     } else if (arch.startsWith("aarch64") || arch.startsWith("arm64")) {
-                        loadNative("lightgbm4j/osx/aarch64/", "lib_lightgbm.dylib");
-                        loadNative("lightgbm4j/osx/aarch64/", "lib_lightgbm_swig.dylib");
+                        loadNative("lightgbm4j/osx/aarch64/", "lib_lightgbm.dylib", "lib_lightgbm_swig.dylib");
                         nativeLoaded = true;
                     } else {
                         logger.warn("arch " + arch + " is not supported");
@@ -105,8 +108,7 @@ public class LGBMBooster implements AutoCloseable {
                     throw err;
                 }
             } else if (os.startsWith("Windows")) {
-                loadNative("lightgbm4j/windows/x86_64/", "lib_lightgbm.dll");
-                loadNative("lightgbm4j/windows/x86_64/", "lib_lightgbm_swig.dll");
+                loadNative("lightgbm4j/windows/x86_64/", "lib_lightgbm.dll", "lib_lightgbm_swig.dll");
                 nativeLoaded = true;
             } else {
                 logger.error("Only Linux@x86_64, Windows@x86_64, Mac@x86_64 and Mac@aarch are supported");
@@ -114,54 +116,100 @@ public class LGBMBooster implements AutoCloseable {
         }
     }
 
-    private static void loadNative(String path, String name) throws IOException, UnsatisfiedLinkError {
+    /**
+     * Loads the given native libraries in order, either from LIGHTGBM_NATIVE_LIB_PATH or from bundled resources.
+     */
+    private static void loadNative(String path, String... names) throws IOException, UnsatisfiedLinkError {
         String nativePathOverride = System.getenv("LIGHTGBM_NATIVE_LIB_PATH");
         if (nativePathOverride != null) {
             if (!nativePathOverride.endsWith("/")) {
                 nativePathOverride = nativePathOverride + "/";
             }
-            String libFile = nativePathOverride + name;
-            logger.info("LIGHTGBM_NATIVE_LIB_PATH is set: loading " + libFile);
-            try {
-                System.load(libFile);
-            } catch (UnsatisfiedLinkError err) {
-                logger.error("Cannot load library:" + err.getMessage(), err);
-                throw err;
+            for (String name : names) {
+                String libFile = nativePathOverride + name;
+                logger.info("LIGHTGBM_NATIVE_LIB_PATH is set: loading " + libFile);
+                try {
+                    System.load(libFile);
+                } catch (UnsatisfiedLinkError err) {
+                    logger.error("Cannot load library:" + err.getMessage(), err);
+                    throw err;
+                }
             }
         } else {
-            logger.info("Loading native lib from resource " + path + "/" + name);
-            String tmp = System.getProperty("java.io.tmpdir");
-            File libFile = new File(tmp + File.separator + name);
-            if (libFile.exists()) {
-                logger.info(libFile + " already exists");
-                extractResource(path + name, name, libFile);
-            } else {
-                extractResource(path + name, name, libFile);
-            }
-            logger.info("Extracted file: exists=" + libFile.exists() + " path=" + libFile);
+            Path tmp = Paths.get(System.getProperty("java.io.tmpdir"));
+            cleanupStaleExtractDirs(tmp);
+            Path dir = Files.createTempDirectory(tmp, EXTRACT_DIR_PREFIX);
             try {
-                System.load(libFile.toString());
-            } catch (UnsatisfiedLinkError err) {
-                logger.error("Cannot load library:" + err.getMessage(), err);
-                throw err;
+                for (String name : names) {
+                    logger.info("Loading native lib from resource " + path + name);
+                    // keep the original name: on Windows lib_lightgbm_swig.dll imports lib_lightgbm.dll by file name
+                    Path libFile = dir.resolve(name);
+                    extractResource(path + name, name, libFile);
+                    try {
+                        System.load(libFile.toString());
+                    } catch (UnsatisfiedLinkError err) {
+                        logger.error("Cannot load library:" + err.getMessage(), err);
+                        throw err;
+                    }
+                }
+            } finally {
+                // loaded libraries stay mapped after deletion, except on Windows where deletion fails and
+                // cleanupStaleExtractDirs removes them on a later start
+                deleteDirQuietly(dir);
             }
         }
     }
 
-    private static void extractResource(String path, String name, File dest) throws IOException {
-        logger.info("Extracting native lib " + dest);
-        InputStream libStream = LGBMBooster.class.getClassLoader().getResourceAsStream(path);
-        ByteArrayOutputStream libByteStream = new ByteArrayOutputStream();
-        copyStream(libStream, libByteStream);
-        libStream.close();
+    private static final String EXTRACT_DIR_PREFIX = "lightgbm4j-";
+    private static final long STALE_EXTRACT_DIR_AGE_MILLIS = 60 * 60 * 1000L;
 
-        InputStream md5Stream = LGBMBooster.class.getClassLoader().getResourceAsStream(path + ".md5");
-        ByteArrayOutputStream md5ByteStream = new ByteArrayOutputStream();
-        copyStream(md5Stream, md5ByteStream);
-        md5Stream.close();
-        String expectedDigest = md5ByteStream.toString();
+    /**
+     * Removes extraction directories left behind by earlier JVMs. The age threshold avoids racing with a JVM that has
+     * extracted but not yet loaded its libraries.
+     */
+    private static void cleanupStaleExtractDirs(Path tmp) {
+        long threshold = System.currentTimeMillis() - STALE_EXTRACT_DIR_AGE_MILLIS;
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(tmp, EXTRACT_DIR_PREFIX + "*")) {
+            for (Path dir : dirs) {
+                try {
+                    if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)
+                            && Files.getLastModifiedTime(dir, LinkOption.NOFOLLOW_LINKS).toMillis() < threshold) {
+                        deleteDirQuietly(dir);
+                    }
+                } catch (IOException e) {
+                    logger.debug("Cannot check stale native lib dir " + dir + ": " + e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            logger.debug("Cannot list " + tmp + " for stale native lib dirs: " + e.getMessage());
+        }
+    }
+
+    private static void deleteDirQuietly(Path dir) {
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(dir)) {
+            for (Path file : files) {
+                try {
+                    Files.deleteIfExists(file);
+                } catch (IOException e) {
+                    logger.debug("Cannot delete " + file + ": " + e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            logger.debug("Cannot list " + dir + ": " + e.getMessage());
+        }
         try {
-            byte[] digest = MessageDigest.getInstance("MD5").digest(libByteStream.toByteArray());
+            Files.deleteIfExists(dir);
+        } catch (IOException e) {
+            logger.debug("Cannot delete " + dir + ": " + e.getMessage());
+        }
+    }
+
+    private static void extractResource(String path, String name, Path dest) throws IOException {
+        logger.info("Extracting native lib " + dest);
+        byte[] lib = readResource(path);
+        String expectedDigest = new String(readResource(path + ".md5"), StandardCharsets.US_ASCII);
+        try {
+            byte[] digest = MessageDigest.getInstance("MD5").digest(lib);
             String checksum = new BigInteger(1, digest).toString(16);
             for (int i=0; i<32 - checksum.length(); i++) {
                 checksum = "0" + checksum;
@@ -179,13 +227,22 @@ public class LGBMBooster implements AutoCloseable {
                 logger.warn("\n\n\n");
                 //throw new IOException("hash mismatch");
             }
-            ByteArrayInputStream source = new ByteArrayInputStream(libByteStream.toByteArray());
-            OutputStream fileStream = new FileOutputStream(dest);
-            copyStream(source, fileStream);
-            source.close();
-            fileStream.close();
         } catch (NoSuchAlgorithmException ex) {
             throw new IOException("md5 algorithm not supported, cannot check digest");
+        }
+        try (OutputStream fileStream = Files.newOutputStream(dest, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            fileStream.write(lib);
+        }
+    }
+
+    private static byte[] readResource(String path) throws IOException {
+        try (InputStream stream = LGBMBooster.class.getClassLoader().getResourceAsStream(path)) {
+            if (stream == null) {
+                throw new IOException("Resource not found in classpath: " + path);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            copyStream(stream, out);
+            return out.toByteArray();
         }
     }
 
